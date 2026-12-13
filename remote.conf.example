@@ -1,0 +1,4 @@
+REMOTE_HOST=192.168.1.50
+REMOTE_USER=sohan
+REMOTE_KEY=~/.ssh/id_ed25519
+REMOTE_DIR=~/virtual-screen

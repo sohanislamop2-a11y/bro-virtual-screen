@@ -1,0 +1,8 @@
+{"name": "test-app-click-type", "steps": [
+ {"action": "launch", "cmd": ["/home/hatch/workspace/virtual-screen/venv/bin/python", "/home/hatch/workspace/virtual-screen/test_app.py"]},
+ {"action": "wait", "seconds": 2},
+ {"action": "click-text", "text": "CLICK ME"},
+ {"action": "wait-change", "timeout": 5},
+ {"action": "type", "text": "Auto task kaj kore!"},
+ {"action": "screenshot", "path": "/home/hatch/workspace/virtual-screen/proof/19-auto-task.png"}
+]}

@@ -1,0 +1,14 @@
+[
+ [
+  "click-text",
+  "CLICK ME"
+ ],
+ [
+  "wait",
+  0.5
+ ],
+ [
+  "type",
+  "Macro kaj kore!"
+ ]
+]
