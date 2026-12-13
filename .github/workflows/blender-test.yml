@@ -1,0 +1,26 @@
+name: Blender Test
+on: [workflow_dispatch]
+jobs:
+  blender:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Machine info
+        run: |
+          nproc; free -h; df -h /
+      - name: Install Blender 4.5.14
+        run: |
+          curl -L -o /tmp/blender.tar.xz https://mirrors.ocf.berkeley.edu/blender/release/Blender4.5/blender-4.5.14-linux-x64.tar.xz
+          mkdir -p ~/blender && tar -xf /tmp/blender.tar.xz -C ~/blender --strip-components=1
+          ~/blender/blender --version
+      - name: Render alu-peyaj scene
+        run: |
+          mkdir -p ~/blender-out
+          time ~/blender/blender -b --python blender/alu_peyaj_scene.py
+          ls -lh ~/blender-out
+      - name: Upload render
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: blender-render
+          path: ~/blender-out/
