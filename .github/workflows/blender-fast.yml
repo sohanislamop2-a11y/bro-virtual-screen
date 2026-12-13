@@ -1,0 +1,60 @@
+name: Blender Fast
+on: [workflow_dispatch]
+jobs:
+  eevee-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache Blender
+        uses: actions/cache@v4
+        with:
+          path: ~/blender
+          key: blender-4.5.14-linux-x64
+      - name: Install Blender if needed
+        run: |
+          if [ ! -x ~/blender/blender ]; then
+            curl -L -o /tmp/blender.tar.xz https://mirrors.ocf.berkeley.edu/blender/release/Blender4.5/blender-4.5.14-linux-x64.tar.xz
+            mkdir -p ~/blender && tar -xf /tmp/blender.tar.xz -C ~/blender --strip-components=1
+          fi
+          ~/blender/blender --version
+      - name: Eevee render test
+        run: |
+          sudo apt-get update && sudo apt-get install -y libegl1 libgl1 xvfb
+          mkdir -p ~/blender-out
+          time xvfb-run -a env ENGINE=eevee FRAME=1 ~/blender/blender -b --python blender/fast_render.py || echo "EEVEE_FAILED"
+          ls -lh ~/blender-out || true
+      - name: Cycles low-sample denoise
+        run: |
+          time env ENGINE=cycles SAMPLES=8 FRAME=2 ~/blender/blender -b --python blender/fast_render.py
+          ls -lh ~/blender-out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: blender-fast-test
+          path: ~/blender-out/
+  parallel-frames:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        frame: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache Blender
+        uses: actions/cache@v4
+        with:
+          path: ~/blender
+          key: blender-4.5.14-linux-x64
+      - name: Install Blender if needed
+        run: |
+          if [ ! -x ~/blender/blender ]; then
+            curl -L -o /tmp/blender.tar.xz https://mirrors.ocf.berkeley.edu/blender/release/Blender4.5/blender-4.5.14-linux-x64.tar.xz
+            mkdir -p ~/blender && tar -xf /tmp/blender.tar.xz -C ~/blender --strip-components=1
+          fi
+      - name: Render one frame
+        run: |
+          mkdir -p ~/blender-out
+          time env ENGINE=cycles SAMPLES=8 FRAME=${{ matrix.frame }} FRAMES=12 ~/blender/blender -b --python blender/fast_render.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frame-${{ matrix.frame }}
+          path: ~/blender-out/
