@@ -1,0 +1,21 @@
+name: Virtual Screen Test
+on: [push, workflow_dispatch]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb tesseract-ocr xclip ffmpeg python3-tk
+          python3 -m venv venv
+          venv/bin/pip install python-xlib pillow numpy
+      - name: Core test
+        run: bash test_system.sh
+      - name: Screenshot artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: virtual-screen-proof
+          path: proof/test-system.png
