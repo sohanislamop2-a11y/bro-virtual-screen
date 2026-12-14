@@ -1,0 +1,343 @@
+# Live virtual-screen test on a GitHub-hosted runner.
+#
+# What this does:
+#   Xvfb (:99, 1280x800) -> animated test window (anim_app.py)
+#   -> view-only live server (live_server.py) on 127.0.0.1:8765
+#   -> cloudflared quick tunnel -> https://<random>.trycloudflare.com
+#   The full LIVE_URL (with a random per-run token) is printed to the
+#   job log and the step summary, then the job holds for 25 minutes.
+#
+# Coordinator notes:
+#   - __ANIM_APP__ and __LIVE_SERVER__ below are placeholders on their own
+#     lines inside quoted heredocs. Replace each placeholder line with the
+#     real Python file content, indenting EVERY inserted line by 10 spaces
+#     to match the YAML block scalar, otherwise the workflow YAML breaks.
+#   - The inserted code must not contain a line that is exactly
+#     PYEOF_ANIM or PYEOF_SERVER (the heredoc delimiters).
+#   - Assumed contract: live_server.py binds 127.0.0.1:8765, reads the
+#     token from the LIVE_TOKEN environment variable, and checks it
+#     against the ?token= query parameter. anim_app.py draws on $DISPLAY.
+name: Live Virtual Screen Test
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/live-test.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  live-screen:
+    name: Live virtual screen (25 min)
+    runs-on: ubuntu-latest
+    # Install (~1-2 min) + startup + 25 min hold must fit inside this.
+    timeout-minutes: 30
+    env:
+      DISPLAY: ":99"
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Xvfb, Tk, ffmpeg and Python packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            xvfb \
+            python3-tk \
+            python3-venv \
+            ffmpeg
+          # --system-site-packages is required so the venv python can see
+          # the system tkinter (python3-tk); pillow/python-xlib go in the venv.
+          python3 -m venv --system-site-packages .venv
+          .venv/bin/python -m pip install --no-cache-dir pillow python-xlib
+          .venv/bin/python -c "import tkinter, PIL, Xlib; print('tkinter/Pillow/python-xlib OK')"
+
+      # Everything long-lived runs in this one shell so the background
+      # processes, the token and the cleanup trap share one lifecycle.
+      - name: Start Xvfb, animated app, live server and tunnel (holds 25 min)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          XVFB_PID=""
+          ANIM_PID=""
+          SERVER_PID=""
+          CF_PID=""
+
+          cleanup() {
+            echo "Cleaning up background processes..."
+            for pid in "$CF_PID" "$SERVER_PID" "$ANIM_PID" "$XVFB_PID"; do
+              if [ -n "$pid" ]; then
+                kill "$pid" 2>/dev/null || true
+              fi
+            done
+            wait 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          trap 'cleanup; exit 130' INT
+          trap 'cleanup; exit 143' TERM
+
+          dump_logs() {
+            for f in xvfb.log anim_app.log live_server.log cloudflared.log; do
+              if [ -f "$f" ]; then
+                echo "----- $f (last 50 lines) -----"
+                tail -n 50 "$f" || true
+              fi
+            done
+          }
+
+          # --- Embedded Python files (coordinator replaces placeholders) ---
+          cat > anim_app.py <<'PYEOF_ANIM'
+          #!/usr/bin/env python3
+          """Bro Virtual Screen LIVE test animation (nothing private)."""
+          import os, tkinter as tk
+          from datetime import datetime, timedelta, timezone
+          try:
+              from zoneinfo import ZoneInfo
+              DHAKA = ZoneInfo("Asia/Dhaka")
+          except Exception:
+              DHAKA = timezone(timedelta(hours=6), "Asia/Dhaka")
+
+          os.environ.setdefault("DISPLAY", ":99")
+
+          root = tk.Tk()
+          root.title("Bro Virtual Screen LIVE test - GitHub machine")
+          root.geometry("1100x700")
+          root.configure(bg="#101826")
+
+          tk.Label(root, text="Bro Virtual Screen LIVE test - GitHub machine",
+                   font=("DejaVu Sans", 28, "bold"), fg="#ffffff", bg="#101826").pack(pady=(28, 6))
+          clock = tk.Label(root, text="--:--:--", font=("DejaVu Sans", 96, "bold"),
+                           fg="#4ade80", bg="#101826")
+          clock.pack(pady=4)
+          sub = tk.Label(root, text="", font=("DejaVu Sans", 20), fg="#cbd5e1", bg="#101826")
+          sub.pack(pady=2)
+          canvas = tk.Canvas(root, width=1000, height=320, bg="#1e293b", highlightthickness=0)
+          canvas.pack(pady=18)
+          ball = canvas.create_oval(40, 40, 130, 130, fill="#f59e0b", outline="#ffffff", width=3)
+          box = canvas.create_rectangle(820, 200, 920, 300, fill="#38bdf8", outline="#ffffff", width=3)
+          canvas.create_text(500, 160, text="LIVE", font=("DejaVu Sans", 44, "bold"), fill="#ffffff")
+
+          state = {"n": 0, "bx": 40, "by": 40, "vx": 14, "vy": 9, "xx": 820, "xv": -11}
+          COLORS = ["#f59e0b", "#ef4444", "#22c55e", "#38bdf8", "#a78bfa", "#f472b6"]
+
+          def tick():
+              state["n"] += 1
+              now = datetime.now(DHAKA)
+              clock.config(text=now.strftime("%H:%M:%S"))
+              sub.config(text=f"Dhaka time  •  {now.strftime('%Y-%m-%d %H:%M:%S')} (Asia/Dhaka)  •  counter: {state['n']}")
+              # Moving ball (bounces) + moving box (slides).
+              state["bx"] += state["vx"]; state["by"] += state["vy"]
+              if state["bx"] <= 0 or state["bx"] >= 910:
+                  state["vx"] *= -1; state["bx"] = max(0, min(910, state["bx"]))
+                  canvas.itemconfig(ball, fill=COLORS[state["n"] % len(COLORS)])
+              if state["by"] <= 0 or state["by"] >= 230:
+                  state["vy"] *= -1; state["by"] = max(0, min(230, state["by"]))
+                  canvas.itemconfig(ball, fill=COLORS[(state["n"] + 3) % len(COLORS)])
+              canvas.coords(ball, state["bx"], state["by"], state["bx"] + 90, state["by"] + 90)
+              state["xx"] += state["xv"]
+              if state["xx"] <= 0 or state["xx"] >= 900:
+                  state["xv"] *= -1; state["xx"] = max(0, min(900, state["xx"]))
+              canvas.coords(box, state["xx"], 200, state["xx"] + 100, 300)
+              root.after(200, tick)
+
+          tick()
+          root.mainloop()
+          PYEOF_ANIM
+
+          cat > live_server.py <<'PYEOF_SERVER'
+          #!/usr/bin/env python3
+          """VIEW-ONLY live frame server. GET / and /frame.jpg only; no control endpoints."""
+          import hmac, io, os, threading, time
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          from urllib.parse import parse_qs, urlparse
+
+          TOKEN = os.environ.get("LIVE_TOKEN", "")
+          DISPLAY = os.environ.get("DISPLAY", ":99")
+          _latest = {"jpeg": None}
+          _lock = threading.Lock()
+
+          def capture_loop():
+              from PIL import Image
+              from Xlib import X, display as xdisplay
+              while True:
+                  try:
+                      d = xdisplay.Display(DISPLAY)
+                      root = d.screen().root
+                      g = root.get_geometry()
+                      raw = root.get_image(0, 0, g.width, g.height, X.ZPixmap, 0xFFFFFFFF)
+                      img = Image.frombytes("RGBX", (g.width, g.height), raw.data, "raw", "BGRX").convert("RGB")
+                      buf = io.BytesIO()
+                      img.save(buf, "JPEG", quality=65)
+                      with _lock:
+                          _latest["jpeg"] = buf.getvalue()
+                      d.close()
+                  except Exception:
+                      pass
+                  time.sleep(0.5)
+
+          PAGE = """<!doctype html><html><head><meta charset=utf-8>
+          <meta name=viewport content="width=device-width,initial-scale=1">
+          <title>Bro Virtual Screen LIVE test</title>
+          <style>body{margin:0;background:#0b1220;color:#fff;font-family:sans-serif;text-align:center}
+          img{max-width:100%;height:auto}h1{font-size:18px;padding:10px}</style></head>
+          <body><h1>Bro Virtual Screen LIVE test - GitHub machine (view only)</h1>
+          <img id=f alt="live frame">
+          <script>
+          const t=new URLSearchParams(location.search).get('token')||'';
+          function r(){document.getElementById('f').src='/frame.jpg?token='+encodeURIComponent(t)+'&t='+Date.now();}
+          r();setInterval(r,700);
+          </script></body></html>"""
+
+          class Handler(BaseHTTPRequestHandler):
+              def _send(self, code, body=b"", ctype="text/plain; charset=utf-8"):
+                  self.send_response(code)
+                  self.send_header("Content-Type", ctype)
+                  self.send_header("Content-Length", str(len(body)))
+                  self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+                  self.send_header("Pragma", "no-cache")
+                  self.end_headers()
+                  if body:
+                      self.wfile.write(body)
+
+              def _authorized(self, query):
+                  given = parse_qs(query).get("token", [""])[0]
+                  return bool(TOKEN) and hmac.compare_digest(given, TOKEN)
+
+              def do_GET(self):
+                  u = urlparse(self.path)
+                  if u.path not in ("/", "/frame.jpg"):
+                      return self._send(404, b"not found")
+                  if not self._authorized(u.query):
+                      return self._send(401, b"unauthorized")
+                  if u.path == "/":
+                      return self._send(200, PAGE.encode(), "text/html; charset=utf-8")
+                  with _lock:
+                      jpeg = _latest["jpeg"]
+                  if not jpeg:
+                      return self._send(503, b"frame not ready")
+                  self._send(200, jpeg, "image/jpeg")
+
+              # View-only: every non-GET method is refused; no control endpoints exist.
+              def _method_not_allowed(self):
+                  self._send(405, b"method not allowed")
+              do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = _method_not_allowed
+
+              def log_message(self, *args):
+                  pass
+
+          if __name__ == "__main__":
+              threading.Thread(target=capture_loop, daemon=True).start()
+              ThreadingHTTPServer(("127.0.0.1", 8765), Handler).serve_forever()
+          PYEOF_SERVER
+
+          chmod +x anim_app.py live_server.py
+
+          # --- Random per-run token ---
+          # Deliberately NOT masked with ::add-mask::, because the whole
+          # point is that Sohan copies LIVE_URL from the log/summary.
+          # Anyone who can read this run's log can view the screen until
+          # the job ends; the token dies with the job.
+          LIVE_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+          export LIVE_TOKEN
+
+          # --- Virtual display ---
+          echo "Starting Xvfb on :99 (1280x800)..."
+          Xvfb :99 -screen 0 1280x800x24 -nolisten tcp >xvfb.log 2>&1 &
+          XVFB_PID=$!
+          for _ in $(seq 1 50); do
+            [ -S /tmp/.X11-unix/X99 ] && break
+            kill -0 "$XVFB_PID" 2>/dev/null || { echo "Xvfb died"; dump_logs; exit 1; }
+            sleep 0.2
+          done
+          [ -S /tmp/.X11-unix/X99 ] || { echo "Xvfb socket never appeared"; dump_logs; exit 1; }
+
+          # --- Animated test window ---
+          echo "Starting animated test window..."
+          DISPLAY=:99 .venv/bin/python anim_app.py >anim_app.log 2>&1 &
+          ANIM_PID=$!
+
+          # --- View-only live server ---
+          echo "Starting live server on 127.0.0.1:8765..."
+          DISPLAY=:99 LIVE_TOKEN="$LIVE_TOKEN" .venv/bin/python live_server.py >live_server.log 2>&1 &
+          SERVER_PID=$!
+
+          # Wait for the server to answer HTTP (any status code counts;
+          # a token check may legitimately return 401/403 here).
+          server_up=""
+          for _ in $(seq 1 60); do
+            if curl -s -o /dev/null --max-time 2 http://127.0.0.1:8765/; then
+              server_up=1
+              break
+            fi
+            kill -0 "$SERVER_PID" 2>/dev/null || { echo "Live server died"; dump_logs; exit 1; }
+            sleep 0.5
+          done
+          [ -n "$server_up" ] || { echo "Live server never answered on :8765"; dump_logs; exit 1; }
+          kill -0 "$ANIM_PID" 2>/dev/null || { echo "Animated app died"; dump_logs; exit 1; }
+          echo "Animated app and live server are up."
+
+          # --- cloudflared quick tunnel ---
+          echo "Downloading cloudflared..."
+          curl -fsSL -o cloudflared \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x cloudflared
+          ./cloudflared --version
+
+          echo "Starting cloudflared tunnel..."
+          ./cloudflared tunnel --url http://127.0.0.1:8765 --no-autoupdate >cloudflared.log 2>&1 &
+          CF_PID=$!
+
+          TUNNEL_URL=""
+          for _ in $(seq 1 90); do
+            TUNNEL_URL="$(grep -Eo 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' cloudflared.log | head -n 1 || true)"
+            [ -n "$TUNNEL_URL" ] && break
+            kill -0 "$CF_PID" 2>/dev/null || { echo "cloudflared died"; dump_logs; exit 1; }
+            sleep 1
+          done
+          [ -n "$TUNNEL_URL" ] || { echo "No trycloudflare URL in cloudflared log"; dump_logs; exit 1; }
+
+          LIVE_URL="${TUNNEL_URL}/?token=${LIVE_TOKEN}"
+          echo "=================================================="
+          echo "LIVE_URL=${LIVE_URL}"
+          echo "View-only. Works for ~25 minutes, until this job ends."
+          echo "=================================================="
+          echo "::notice title=Live virtual screen::${LIVE_URL}"
+
+          {
+            echo "## Live virtual screen"
+            echo ""
+            echo "**[Open the live screen](${LIVE_URL})**"
+            echo ""
+            echo '```'
+            echo "LIVE_URL=${LIVE_URL}"
+            echo '```'
+            echo ""
+            echo "View-only. The link works for about 25 minutes and dies when this job ends."
+            echo "The token in the URL is the only password — anyone with the link (or this run's log) can watch until then."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # --- Hold the job open for 1500s (25 min), watching the processes ---
+          # Chunked instead of one bare `sleep 1500` so a crashed app/server/
+          # tunnel fails the job fast with logs instead of holding a dead link.
+          echo "Holding live screen for 1500 seconds (25 minutes)..."
+          hold_until=$((SECONDS + 1500))
+          while [ "$SECONDS" -lt "$hold_until" ]; do
+            for name_pid in "Xvfb:$XVFB_PID" "anim_app:$ANIM_PID" "live_server:$SERVER_PID" "cloudflared:$CF_PID"; do
+              if ! kill -0 "${name_pid#*:}" 2>/dev/null; then
+                echo "Process died during hold: ${name_pid%%:*}"
+                dump_logs
+                exit 1
+              fi
+            done
+            sleep 10
+          done
+
+          echo "25-minute hold finished. Shutting down."
